@@ -52,8 +52,8 @@ test image.
 <p align="center"><img src="docs/figures/fig_real.jpg" width="100%" alt="Fig. 2" /></p>
 
 **Fig. 2.** ×4 results on the real-world phone photo: wave crest, sign
-lettering, wristwatch, railing. Patches avoid faces; faces are pixelated in the
-overview.
+lettering, wristwatch, railing. Patches avoid faces; in the overview every face
+is covered by an opaque panel (`qa/anonymize.py`).
 
 **TABLE I.** Full-reference quality on the same two test images. Ground truth
 is the original; inputs are its ×4 downscale under four degradations (clean,

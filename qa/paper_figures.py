@@ -5,8 +5,11 @@ Produces:
   qa/results/paper_nriqa.csv                              (no-reference IQA)
   qa/results/paper_runtime.csv                            (seconds per method)
 
-usage: python -I qa/paper_figures.py --art <art.jpg> --real <photo.jpg>
-Faces in the real photo are not used as patches and are pixelated in the overview.
+usage: python -I qa/paper_figures.py --art <art.jpg> --real <photo.jpg> [--figures-only]
+Faces in the real photo are never used as patches; in the overview they are
+covered by opaque editorial panels (qa/anonymize.py), not blurred or pixelated.
+--figures-only redraws the two figures from existing outputs in qa/data/paper/out
+without re-running the models or rewriting the result CSVs.
 """
 import argparse
 import csv
@@ -14,10 +17,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I does not add the script dir
+from anonymize import apply_masks  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(ROOT, "qa", "data", "paper")
@@ -42,7 +49,14 @@ PATCH = 55
 ART_PATCHES = [(816, 184), (720, 360), (236, 380)]
 # real photo: wave crest + rock, sign lettering, wristwatch, railing + twigs (no faces)
 REAL_PATCHES = {"waves": (1985, 1585), "sign": (2440, 2738), "watch": (2010, 2478), "railing": (262, 1985)}
-FACE_BOXES = [(930, 1580, 380, 440), (1290, 1770, 370, 500), (1560, 1850, 540, 580)]  # x, y, w, h
+# human-verified face boxes of the real photo (YuNet + manual review, 2026-11-30);
+# anonymize.py pads them and draws opaque panels in the frozen palette.
+FACE_REGIONS = [
+    dict(x=973, y=1707, w=280, h=334, kind="face"),
+    dict(x=1358, y=1909, w=264, h=342, kind="face"),
+    dict(x=1607, y=1970, w=413, h=464, kind="face"),
+]
+FACE_PALETTE = "ivory"
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231"]
 
 
@@ -94,38 +108,15 @@ def run_methods(inputs):
     return outs, times
 
 
-def pixelate(im, boxes, scale=1.0):
-    im = im.copy()
-    for x, y, w, h in boxes:
-        b = tuple(int(v * scale) for v in (x, y, x + w, y + h))
-        region = im.crop(b)
-        small = region.resize((max(1, region.width // 18), max(1, region.height // 18)), Image.BILINEAR)
-        im.paste(small.resize(region.size, Image.NEAREST), b[:2])
-    return im
-
-
-def pixelate_faces(im):
-    """Coarse pixelation of every detected face (OpenCV Haar, frontal + profile)
-    plus the hand-checked boxes for this photo."""
-    import cv2
-
-    arr = np.asarray(im.convert("L"))
-    small = cv2.resize(arr, (arr.shape[1] // 4, arr.shape[0] // 4))
-    boxes = []
-    for casc in ["haarcascade_frontalface_default.xml", "haarcascade_profileface.xml"]:
-        det = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, casc))
-        for (x, y, w, h) in det.detectMultiScale(small, 1.08, 4, minSize=(30, 30)):
-            boxes.append((x * 4, y * 4, w * 4, h * 4))
-    boxes += FACE_BOXES
-    out = im.copy()
-    for x, y, w, h in boxes:
-        m = int(0.35 * max(w, h))
-        b = (max(0, x - m), max(0, y - m), min(im.width, x + w + m), min(im.height, y + h + m))
-        region = out.crop(b)
-        blk = max(1, region.width // 7)
-        tiny = region.resize((max(1, region.width // blk), max(1, region.height // blk)), Image.BILINEAR)
-        out.paste(tiny.resize(region.size, Image.NEAREST), b[:2])
-    return out
+def existing_outputs(inputs):
+    """{method: {name: path}} for outputs already in qa/data/paper/out (for --figures-only)."""
+    outs = {}
+    for key, _, _ in METHODS:
+        outs[key] = {name: os.path.join(WORK, "out", key, name + ".png") for name in inputs}
+        missing = [p for p in outs[key].values() if not os.path.exists(p)]
+        if missing:
+            raise SystemExit(f"--figures-only: missing {missing[0]}; run without the flag first")
+    return outs
 
 
 def figure(rows, overview, title, out_path):
@@ -165,6 +156,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--art", required=True)
     ap.add_argument("--real", required=True)
+    ap.add_argument("--figures-only", action="store_true")
     a = ap.parse_args()
     os.makedirs(os.path.join(WORK, "in"), exist_ok=True)
     os.makedirs(FIG, exist_ok=True)
@@ -181,7 +173,7 @@ def main():
         real.crop((x, y, x + 384, y + 384)).save(p)
         inputs[f"real_{name}"] = p
 
-    outs, times = run_methods(inputs)
+    outs, times = (existing_outputs(inputs), {}) if a.figures_only else run_methods(inputs)
 
     # --- Fig. art ------------------------------------------------------------
     art_in = Image.open(inputs["art"])
@@ -196,7 +188,7 @@ def main():
            os.path.join(FIG, "fig_art.jpg"))
 
     # --- Fig. real -----------------------------------------------------------
-    ov = pixelate_faces(real)
+    ov = apply_masks(real, FACE_REGIONS, FACE_PALETTE)
     d = ImageDraw.Draw(ov)
     rows = []
     s = PATCH
@@ -205,8 +197,11 @@ def main():
         ox, oy = px - cx, py - cy
         d.rectangle([px - 60, py - 60, px + s + 60, py + s + 60], outline=COLORS[i], width=22)
         rows.append((name, {k: Image.open(outs[k][f"real_{name}"]).crop((ox * 4, oy * 4, (ox + s) * 4, (oy + s) * 4)) for k, _, _ in METHODS}))
-    figure(rows, ov, "Fig. 2. x4 results on the real-world phone photo (3024x4032, JPEG). Patches avoid faces; faces pixelated in the overview.",
+    figure(rows, ov, "Fig. 2. x4 results on the real-world phone photo (3024x4032, JPEG). Patches avoid faces; faces covered by opaque panels in the overview.",
            os.path.join(FIG, "fig_real.jpg"))
+    if a.figures_only:
+        print("figures redrawn; results CSVs left unchanged")
+        return
 
     # --- no-reference IQA --------------------------------------------------------
     import pyiqa
